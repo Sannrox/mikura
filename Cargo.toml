@@ -34,3 +34,6 @@ path = "src/lib.rs"
 # stay a fraction of the size.
 [profile.dev.package."*"]
 debug = false
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
