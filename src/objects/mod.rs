@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use crc32fast::Hasher as Crc;
 
-use crate::codec::{read_str, take, write_str};
+use crate::codec::{read_str, read_u32, read_u64, take, write_str};
 use crate::crypto::{decode_catalog, encode_catalog, WrappedDek};
 
 /// Snapshot object magic (`MKMANI02`).
@@ -478,15 +478,15 @@ fn write_segments(body: &mut Vec<u8>, segments: &[Segment]) -> Result<(), String
 }
 
 fn read_segments(cur: &mut &[u8]) -> Result<Vec<Segment>, String> {
-    let n = u32::from_le_bytes(take::<4>(cur)?.try_into().unwrap()) as usize;
+    let n = read_u32(cur)? as usize;
     let mut segments = Vec::with_capacity(n);
     for _ in 0..n {
         let key = read_str(cur)?;
         if !valid_key(&key) {
             return Err("bad segment key".into());
         }
-        let first_page = u32::from_le_bytes(take::<4>(cur)?.try_into().unwrap());
-        let page_count = u32::from_le_bytes(take::<4>(cur)?.try_into().unwrap());
+        let first_page = read_u32(cur)?;
+        let page_count = read_u32(cur)?;
         if page_count == 0 {
             return Err("segment page count is zero".into());
         }
@@ -514,7 +514,7 @@ pub(crate) fn decode_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if bytes.len() < CRC_LEN + MANIFEST_FORMAT.len() {
         return Err("short manifest".into());
     }
-    let expected = u32::from_le_bytes(bytes[..CRC_LEN].try_into().unwrap());
+    let expected = read_u32(&mut &bytes[..CRC_LEN])?;
     let body = &bytes[CRC_LEN..];
     if crc32(body) != expected {
         return Err("manifest checksum mismatch".into());
@@ -524,8 +524,8 @@ pub(crate) fn decode_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if magic != MANIFEST_FORMAT && magic != MANIFEST_FORMAT_V1 {
         return Err("bad manifest magic".into());
     }
-    let version = u64::from_le_bytes(take::<8>(&mut cur)?.try_into().unwrap());
-    let committed_pages = u32::from_le_bytes(take::<4>(&mut cur)?.try_into().unwrap());
+    let version = read_u64(&mut cur)?;
+    let committed_pages = read_u32(&mut cur)?;
     let flags = take::<1>(&mut cur)?[0];
     let encrypted = flags & FLAG_ENCRYPTED != 0;
     let snapshot = magic == MANIFEST_FORMAT || flags & FLAG_SNAPSHOT != 0;
@@ -535,7 +535,7 @@ pub(crate) fn decode_manifest(bytes: &[u8]) -> Result<Manifest, String> {
             read_named_key(&mut cur)?,
             read_named_key(&mut cur)?,
             read_named_key(&mut cur)?,
-            u32::from_le_bytes(take::<4>(&mut cur)?.try_into().unwrap()),
+            read_u32(&mut cur)?,
         )
     } else {
         (String::new(), String::new(), String::new(), 0)

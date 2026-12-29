@@ -334,7 +334,7 @@ impl Store {
             return Err("partitioned snapshot too short".into());
         }
         let (index, crc_bytes) = checksummed.split_at(checksummed.len() - 4);
-        check_join_crc(index, u32::from_le_bytes(crc_bytes.try_into().unwrap()))?;
+        check_join_crc(index, crc_bytes)?;
         let parts = crate::crypto::decode_parts(index)?;
         let mut opened = Vec::new();
         for (tenant, blob) in parts {
@@ -346,7 +346,7 @@ impl Store {
                 return Err("tenant snapshot too short".into());
             }
             let (body, crc_bytes) = plain.split_at(plain.len() - 4);
-            check_join_crc(body, u32::from_le_bytes(crc_bytes.try_into().unwrap()))?;
+            check_join_crc(body, crc_bytes)?;
             opened.push(body.to_vec());
         }
         Ok((stamp, opened))
@@ -860,8 +860,7 @@ fn take_delta_frame<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
     }
     let (frame, rest) = cur.split_at(total);
     let (body, crc_bytes) = frame.split_at(body_len);
-    let expected = u32::from_le_bytes(crc_bytes.try_into().unwrap());
-    check_join_crc(body, expected)?;
+    check_join_crc(body, crc_bytes)?;
     *cur = rest;
     Ok(body)
 }

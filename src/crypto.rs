@@ -18,7 +18,7 @@ pub use envelope_keys::{
 };
 use rand::RngCore;
 
-use crate::codec::{read_str, take, write_str};
+use crate::codec::{read_str, read_u16, read_u32, write_str};
 
 /// Superblock catalog tenant for sidecar and checkpoint encryption.
 pub const STORE_KEY_TENANT: &str = "mikura.store";
@@ -153,7 +153,7 @@ pub(crate) fn decode_catalog(cur: &mut &[u8]) -> Result<BTreeMap<String, Wrapped
     if cur.len() < 2 {
         return Err("short key catalog".into());
     }
-    let n = u16::from_le_bytes(take::<2>(cur)?.try_into().unwrap()) as usize;
+    let n = read_u16(cur)? as usize;
     let mut entries = BTreeMap::new();
     for _ in 0..n {
         let tenant = read_str(cur)?;
@@ -192,17 +192,13 @@ pub(crate) fn open_page_body(
     open(dek, body, &aad)
 }
 
-pub(crate) fn read_page_tenant(body: &[u8]) -> Result<(&str, &[u8]), String> {
-    if body.len() < 2 {
-        return Err("short encrypted page tenant".into());
-    }
-    let tenant_len = u16::from_le_bytes(body[..2].try_into().unwrap()) as usize;
-    let header = 2 + tenant_len;
-    if body.len() < header {
-        return Err("short encrypted page tenant".into());
-    }
-    let tenant = std::str::from_utf8(&body[2..header]).map_err(|_| "not utf8".to_string())?;
-    Ok((tenant, &body[header..]))
+pub(crate) fn read_page_tenant(mut body: &[u8]) -> Result<(&str, &[u8]), String> {
+    let len = read_u16(&mut body).map_err(|_| "short encrypted page tenant")? as usize;
+    let (tenant, rest) = body
+        .split_at_checked(len)
+        .ok_or("short encrypted page tenant")?;
+    let tenant = std::str::from_utf8(tenant).map_err(|_| "not utf8".to_string())?;
+    Ok((tenant, rest))
 }
 
 pub(crate) fn seal_blob(dek: &Dek, stamp: u32, plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -216,7 +212,7 @@ pub(crate) fn seal_blob(dek: &Dek, stamp: u32, plaintext: &[u8]) -> Result<Vec<u
 
 pub(crate) fn sealed_stamp(bytes: &[u8]) -> Option<u32> {
     let body = sealed_body(bytes)?;
-    Some(u32::from_le_bytes(body[8..12].try_into().unwrap()))
+    read_u32(&mut &body[8..]).ok()
 }
 
 fn sealed_body(bytes: &[u8]) -> Option<&[u8]> {
@@ -224,8 +220,7 @@ fn sealed_body(bytes: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
-    let expected = u32::from_le_bytes(crc_bytes.try_into().unwrap());
-    if crc32fast::hash(body) != expected {
+    if crc32fast::hash(body).to_le_bytes() != crc_bytes {
         return None;
     }
     Some(body)
@@ -261,14 +256,14 @@ pub(crate) fn decode_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, St
     if cur.len() < 2 {
         return Err("short partitioned snapshot".into());
     }
-    let n = u16::from_le_bytes(take::<2>(&mut cur)?.try_into().unwrap()) as usize;
+    let n = read_u16(&mut cur)? as usize;
     let mut parts = BTreeMap::new();
     for _ in 0..n {
         let tenant = read_str(&mut cur)?;
         if cur.len() < 4 {
             return Err("short tenant snapshot part".into());
         }
-        let len = u32::from_le_bytes(take::<4>(&mut cur)?.try_into().unwrap()) as usize;
+        let len = read_u32(&mut cur)? as usize;
         if cur.len() < len {
             return Err("short tenant snapshot part".into());
         }
@@ -292,7 +287,7 @@ pub(crate) fn matches_tenant(namespace: &str, tenant: Option<&str>) -> bool {
 
 pub(crate) fn open_blob(dek: &Dek, bytes: &[u8]) -> Result<(u32, Vec<u8>), String> {
     let body = sealed_body(bytes).ok_or_else(|| "not a sealed projection".to_string())?;
-    let stamp = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let stamp = read_u32(&mut &body[8..])?;
     let aad = blob_aad(stamp);
     let plain = open(dek, &body[12..], &aad)?;
     Ok((stamp, plain))

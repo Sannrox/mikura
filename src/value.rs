@@ -458,7 +458,9 @@ fn parse_time(time: &str) -> Result<(u32, u32, u32, u32), String> {
                 return Err(format!("timestamp fraction {frac} is invalid"));
             }
             let padded = format!("{frac:0<3}");
-            padded.parse().expect("digits")
+            padded
+                .parse()
+                .map_err(|_| format!("timestamp fraction {frac} is invalid"))?
         }
     };
     Ok((hour, minute, second, milli))
@@ -694,8 +696,8 @@ fn time_series_overlaps(
     let canon = value.canonical();
     let mut parts = canon.split(' ');
     let _uri = parts.next();
-    let start = parts.next().expect("canonical tsref has a start");
-    let end = parts.next().expect("canonical tsref has an end");
+    let start = parts.next().ok_or("missing tsref start")?;
+    let end = parts.next().ok_or("missing tsref end")?;
     if let Some(min) = min {
         if !is_canonical_timestamp(min) {
             return Err(format!("range bound {min} is not canonical UTC millis"));

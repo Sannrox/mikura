@@ -8,7 +8,7 @@ pub(crate) fn write_str(body: &mut Vec<u8>, value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn read_str(cur: &mut &[u8]) -> Result<String, String> {
-    let len = u16::from_le_bytes(take::<2>(cur)?.try_into().unwrap()) as usize;
+    let len = read_u16(cur)? as usize;
     if cur.len() < len {
         return Err("short string".into());
     }
@@ -17,23 +17,24 @@ pub(crate) fn read_str(cur: &mut &[u8]) -> Result<String, String> {
     String::from_utf8(head.to_vec()).map_err(|_| "not utf8".into())
 }
 
+pub(crate) fn read_u16(cur: &mut &[u8]) -> Result<u16, String> {
+    Ok(u16::from_le_bytes(*take(cur)?))
+}
+
 pub(crate) fn read_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    Ok(u32::from_le_bytes(take::<4>(cur)?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(*take(cur)?))
 }
 
 pub(crate) fn read_u64(cur: &mut &[u8]) -> Result<u64, String> {
-    Ok(u64::from_le_bytes(take::<8>(cur)?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(*take(cur)?))
 }
 
 pub(crate) fn read_i64(cur: &mut &[u8]) -> Result<i64, String> {
-    Ok(i64::from_le_bytes(take::<8>(cur)?.try_into().unwrap()))
+    Ok(i64::from_le_bytes(*take(cur)?))
 }
 
-pub(crate) fn take<'a, const N: usize>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    if cur.len() < N {
-        return Err("short body".into());
-    }
-    let (head, rest) = cur.split_at(N);
+pub(crate) fn take<'a, const N: usize>(cur: &mut &'a [u8]) -> Result<&'a [u8; N], String> {
+    let (head, rest) = cur.split_first_chunk().ok_or("short body")?;
     *cur = rest;
     Ok(head)
 }

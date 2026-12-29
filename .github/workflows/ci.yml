@@ -82,6 +82,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Deny panics and unsafe code in libraries
+        shell: bash
+        run: |
+          cargo metadata --format-version 1 --no-deps --locked |
+            jq -er '.metadata["library-lints"][] | "-D" + .' |
+            xargs cargo clippy --workspace --lib --locked --
 
   test:
     name: Build & Test

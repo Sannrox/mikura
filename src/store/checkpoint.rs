@@ -35,8 +35,7 @@ pub(crate) fn checkpoint_stamp(bytes: &[u8]) -> Result<u32, String> {
         return Err("log checkpoint: too short".into());
     }
     let (body, crc) = bytes.split_at(bytes.len() - 4);
-    check_join_crc(body, u32::from_le_bytes(crc.try_into().unwrap()))
-        .map_err(|err| format!("log checkpoint: {err}"))?;
+    check_join_crc(body, crc).map_err(|err| format!("log checkpoint: {err}"))?;
     if &body[..8] != CHECKPOINT_MAGIC {
         return Err("bad checkpoint magic".into());
     }
@@ -715,8 +714,7 @@ fn decode_log_checkpoint_bytes(
         return Err("log checkpoint: too short".into());
     }
     let (body, crc_bytes) = checksummed.split_at(checksummed.len() - 4);
-    check_join_crc(body, u32::from_le_bytes(crc_bytes.try_into().unwrap()))
-        .map_err(|err| format!("log checkpoint: {err}"))?;
+    check_join_crc(body, crc_bytes).map_err(|err| format!("log checkpoint: {err}"))?;
     parse_checkpoint_body(body)
 }
 
