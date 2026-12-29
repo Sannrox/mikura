@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::acl::PropertyAcl;
 use crate::codec::{read_str, read_u32, read_u64, take, write_str};
 use crate::crypto::matches_tenant;
-use crate::joins::{check_join_crc, crc32, Checkpoint, JoinMaps, LiveMeta};
+use crate::joins::{bounded_capacity, check_join_crc, crc32, Checkpoint, JoinMaps, LiveMeta};
 use crate::log::{read_records_after_with_keys, LogWriter, SyncPolicy};
 
 use crate::schema::{SchemaDescriptor, SCHEMA_KIND};
@@ -646,7 +646,7 @@ fn encode_props(body: &mut Vec<u8>, props: &HashMap<String, String>) -> Result<(
 
 fn decode_props(cur: &mut &[u8]) -> Result<HashMap<String, String>, String> {
     let cn = read_u32(cur)? as usize;
-    let mut props = HashMap::with_capacity(cn);
+    let mut props = HashMap::with_capacity(bounded_capacity::<(String, String)>(cn, cur.len()));
     for _ in 0..cn {
         let name = read_str(cur)?;
         let value = read_str(cur)?;
@@ -806,7 +806,10 @@ impl Store {
 
 fn read_instance_schema_versions(cur: &mut &[u8]) -> Result<InstanceSchemaVersions, String> {
     let n = read_u32(cur)? as usize;
-    let mut out = HashMap::with_capacity(n);
+    let mut out = HashMap::with_capacity(bounded_capacity::<((String, String, String), u32)>(
+        n,
+        cur.len(),
+    ));
     for _ in 0..n {
         let namespace = read_str(cur)?;
         let kind = read_str(cur)?;
@@ -873,12 +876,15 @@ fn raise_instance_schema_versions(
 
 fn decode_schema_history(cur: &mut &[u8]) -> Result<SchemaHistory, String> {
     let n = read_u32(cur)? as usize;
-    let mut out = HashMap::with_capacity(n);
+    let mut out = HashMap::with_capacity(bounded_capacity::<(
+        (String, String),
+        Vec<SchemaDescriptor>,
+    )>(n, cur.len()));
     for _ in 0..n {
         let namespace = read_str(cur)?;
         let kind = read_str(cur)?;
         let rn = read_u32(cur)? as usize;
-        let mut rows = Vec::with_capacity(rn);
+        let mut rows = Vec::with_capacity(bounded_capacity::<SchemaDescriptor>(rn, cur.len()));
         for _ in 0..rn {
             let props = decode_props(cur)?;
             let desc = SchemaDescriptor::from_record(&super::ObjectRecord {
@@ -901,7 +907,10 @@ fn decode_schema_history(cur: &mut &[u8]) -> Result<SchemaHistory, String> {
 
 fn decode_action_commits(cur: &mut &[u8]) -> Result<ActionCatalog, String> {
     let n = read_u32(cur)? as usize;
-    let mut out = HashMap::with_capacity(n);
+    let mut out = HashMap::with_capacity(bounded_capacity::<((String, String), ActionCommit)>(
+        n,
+        cur.len(),
+    ));
     for _ in 0..n {
         let namespace = read_str(cur)?;
         let id = read_str(cur)?;
@@ -912,7 +921,7 @@ fn decode_action_commits(cur: &mut &[u8]) -> Result<ActionCatalog, String> {
         let hide_applied = take::<1>(cur)?[0] != 0;
         let props = decode_props(cur)?;
         let mn = read_u32(cur)? as usize;
-        let mut members = Vec::with_capacity(mn);
+        let mut members = Vec::with_capacity(bounded_capacity::<SetMember>(mn, cur.len()));
         for _ in 0..mn {
             let hide = take::<1>(cur)?[0] != 0;
             let member_kind = read_str(cur)?;

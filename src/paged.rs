@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::codec::{read_u16, read_u32, read_u64, take};
-use crate::joins::{crc32, JoinMaps, LiveMeta, ACTION_NONE};
+use crate::joins::{bounded_capacity, crc32, JoinMaps, LiveMeta, ACTION_NONE};
 
 /// Caller-set cap on decoded projection pages (ADR 0048). Zero is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,9 @@ pub(crate) struct PagedFile {
     superblock: Superblock,
     namespaces: HashMap<String, NsDir>,
     ns_names: Vec<String>,
+    /// The id the file stores for each name in `ns_names`, ascending. Stored
+    /// ids skip namespaces without joins; ids outside this type do not.
+    stored_ns: Vec<u32>,
     fault: Mutex<Option<String>>,
 }
 
@@ -548,7 +551,7 @@ fn parse_ns_blob(mut cur: &[u8]) -> Result<HashMap<String, NsDir>, String> {
         let amounts = read_prop_dirs(&mut cur)?;
         let rollups = read_rollup_dirs(&mut cur)?;
         let dn = take_u32(&mut cur)? as usize;
-        let mut declared = Vec::with_capacity(dn);
+        let mut declared = Vec::with_capacity(bounded_capacity::<(u32, u32)>(dn, cur.len()));
         for _ in 0..dn {
             declared.push((take_u32(&mut cur)?, take_u32(&mut cur)?));
         }
@@ -573,7 +576,7 @@ fn parse_ns_blob(mut cur: &[u8]) -> Result<HashMap<String, NsDir>, String> {
 
 fn read_kind_list(cur: &mut &[u8]) -> Result<Vec<(u32, ListRef)>, String> {
     let n = take_u32(cur)? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(bounded_capacity::<(u32, ListRef)>(n, cur.len()));
     for _ in 0..n {
         let kind = take_u32(cur)?;
         out.push((
@@ -590,7 +593,7 @@ fn read_kind_list(cur: &mut &[u8]) -> Result<Vec<(u32, ListRef)>, String> {
 
 fn read_prop_dirs(cur: &mut &[u8]) -> Result<PropDir, String> {
     let n = take_u32(cur)? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(bounded_capacity::<((u32, u32), DirRef)>(n, cur.len()));
     for _ in 0..n {
         let kind = take_u32(cur)?;
         let prop = take_u32(cur)?;
@@ -608,7 +611,7 @@ fn read_prop_dirs(cur: &mut &[u8]) -> Result<PropDir, String> {
 
 fn read_rollup_dirs(cur: &mut &[u8]) -> Result<RollupDir, String> {
     let n = take_u32(cur)? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(bounded_capacity::<((u32, u32, u32), DirRef)>(n, cur.len()));
     for _ in 0..n {
         let leaf = take_u32(cur)?;
         let join = take_u32(cur)?;
@@ -855,14 +858,18 @@ impl PagedFile {
         if len > BODY {
             return Err("namespace directory too large".into());
         }
-        let namespaces = parse_ns_blob(&ns_page[..len])?;
-        let mut ns_names = vec![String::new(); namespaces.len().max(1)];
-        for (name, dir) in &namespaces {
-            let i = dir.ns_id as usize;
-            if ns_names.len() <= i {
-                ns_names.resize(i + 1, String::new());
+        let mut namespaces = parse_ns_blob(&ns_page[..len])?;
+        let mut entries: Vec<_> = namespaces.iter_mut().collect();
+        entries.sort_unstable_by_key(|(_, dir)| dir.ns_id);
+        let mut ns_names = Vec::with_capacity(entries.len());
+        let mut stored_ns = Vec::with_capacity(entries.len());
+        for (i, (name, dir)) in entries.into_iter().enumerate() {
+            if stored_ns.last() == Some(&dir.ns_id) {
+                return Err("duplicate namespace id".into());
             }
-            ns_names[i] = name.clone();
+            stored_ns.push(dir.ns_id);
+            dir.ns_id = i as u32;
+            ns_names.push(name.clone());
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -871,6 +878,7 @@ impl PagedFile {
             superblock,
             namespaces,
             ns_names,
+            stored_ns,
             fault: Mutex::new(None),
         })
     }
@@ -924,13 +932,21 @@ impl PagedFile {
         }
     }
 
+    /// Page `nth` of the run that starts at `start`. A sum past `u32::MAX`
+    /// saturates to a page no file has, so it fails like any missing page.
+    fn page_in_run(&self, start: u32, nth: usize) -> Result<[u8; PAGE], String> {
+        let nth = u32::try_from(nth).unwrap_or(u32::MAX);
+        self.page(start.saturating_add(nth))
+    }
+
     pub(crate) fn intern_string(&self, dir: &NsDir, id: u32) -> Option<String> {
         if id >= dir.intern_len {
             return None;
         }
-        let loc_page = dir.intern_loc_page + id / LOCS_PER_PAGE as u32;
         let loc_off = (id as usize % LOCS_PER_PAGE) * LOC_ENTRY;
-        let loc = self.page(loc_page).ok()?;
+        let loc = self
+            .page_in_run(dir.intern_loc_page, id as usize / LOCS_PER_PAGE)
+            .ok()?;
         let rec_page = u32::from_le_bytes(loc[loc_off..loc_off + 4].try_into().ok()?);
         let rec_off = u16::from_le_bytes(loc[loc_off + 4..loc_off + 6].try_into().ok()?) as usize;
         let rec = self.page(rec_page).ok()?;
@@ -951,9 +967,10 @@ impl PagedFile {
         }
         let mut slot = (hash as usize) % slots;
         for _ in 0..slots {
-            let page = dir.intern_hash_page + (slot / ID_SLOTS) as u32;
             let off = (slot % ID_SLOTS) * ID_SLOT;
-            let rec = self.page(page).ok()?;
+            let rec = self
+                .page_in_run(dir.intern_hash_page, slot / ID_SLOTS)
+                .ok()?;
             let stored_hash = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
             let stored_id = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?);
             if stored_id == u32::MAX {
@@ -969,20 +986,28 @@ impl PagedFile {
 
     fn identity_at(&self, rec_page: u32, rec_off: usize) -> Option<IdentityRow> {
         let page = self.page(rec_page).ok()?;
-        parse_identity_row(page.get(rec_off..BODY)?, self.superblock.sourced).ok()
+        let ((stored, kind, key), meta, owned) =
+            parse_identity_row(page.get(rec_off..BODY)?, self.superblock.sourced).ok()?;
+        let Ok(ns) = self.stored_ns.binary_search(&stored) else {
+            self.set_fault("identity row names an unknown namespace".into());
+            return None;
+        };
+        Some(((ns as u32, kind, key), meta, owned))
     }
 
     pub(crate) fn identity(&self, id: LiveId) -> Option<(LiveMeta, Vec<(u32, u32)>)> {
-        let hash = fnv_u32s(&[id.0, id.1, id.2]);
+        let stored = *self.stored_ns.get(id.0 as usize)?;
+        let hash = fnv_u32s(&[stored, id.1, id.2]);
         let slots = self.superblock.identity_hash_pages as usize * HASH_SLOTS;
         if slots == 0 {
             return None;
         }
         let mut slot = (hash as usize) % slots;
         for _ in 0..slots {
-            let page_id = self.superblock.identity_hash_page + (slot / HASH_SLOTS) as u32;
             let off = (slot % HASH_SLOTS) * HASH_SLOT;
-            let rec = self.page(page_id).ok()?;
+            let rec = self
+                .page_in_run(self.superblock.identity_hash_page, slot / HASH_SLOTS)
+                .ok()?;
             let stored_hash = u64::from_le_bytes(rec[off..off + 8].try_into().ok()?);
             let rec_page = u32::from_le_bytes(rec[off + 8..off + 12].try_into().ok()?);
             if rec_page == 0 {
@@ -1001,12 +1026,12 @@ impl PagedFile {
         None
     }
 
+    /// Grows with the pages it reads; a stored count reserves nothing.
     fn list_ids(&self, list: ListRef) -> Vec<u32> {
-        let mut out = Vec::with_capacity(list.count as usize);
+        let mut out = Vec::new();
         for i in 0..list.count as usize {
-            let page = list.page + (i / U32_PER_PAGE) as u32;
             let slot = i % U32_PER_PAGE;
-            let Ok(rec) = self.page(page) else {
+            let Ok(rec) = self.page_in_run(list.page, i / U32_PER_PAGE) else {
                 break;
             };
             out.push(u32::from_le_bytes(rec.as_chunks().0[slot]));
@@ -1019,9 +1044,8 @@ impl PagedFile {
         let mut hi = list.count as usize;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let page = list.page + (mid / U32_PER_PAGE) as u32;
             let slot = mid % U32_PER_PAGE;
-            let Ok(rec) = self.page(page) else {
+            let Ok(rec) = self.page_in_run(list.page, mid / U32_PER_PAGE) else {
                 return false;
             };
             let got = u32::from_le_bytes(rec.as_chunks().0[slot]);
@@ -1039,9 +1063,8 @@ impl PagedFile {
         let mut hi = dir.count as usize;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let page = dir.page + (mid / LIST_DIRS_PER_PAGE) as u32;
             let off = (mid % LIST_DIRS_PER_PAGE) * LIST_DIR_ENTRY;
-            let rec = self.page(page).ok()?;
+            let rec = self.page_in_run(dir.page, mid / LIST_DIRS_PER_PAGE).ok()?;
             let got = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
             match got.cmp(&parent) {
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -1063,9 +1086,8 @@ impl PagedFile {
         let mut hi = dir.count as usize;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let page = dir.page + (mid / PARENTS_PER_PAGE) as u32;
             let off = (mid % PARENTS_PER_PAGE) * PARENT_ENTRY;
-            let rec = self.page(page).ok()?;
+            let rec = self.page_in_run(dir.page, mid / PARENTS_PER_PAGE).ok()?;
             let got = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
             match got.cmp(&parent) {
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -1124,11 +1146,10 @@ impl PagedFile {
         let Some((_, dref)) = dir.by_prop.iter().find(|(k, _)| *k == (kind, prop)) else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(dref.count as usize);
+        let mut out = Vec::new();
         for i in 0..dref.count as usize {
-            let page = dref.page + (i / LIST_DIRS_PER_PAGE) as u32;
             let off = (i % LIST_DIRS_PER_PAGE) * LIST_DIR_ENTRY;
-            let Ok(rec) = self.page(page) else {
+            let Ok(rec) = self.page_in_run(dref.page, i / LIST_DIRS_PER_PAGE) else {
                 break;
             };
             let words = rec[off..].as_chunks().0;
@@ -1183,9 +1204,8 @@ impl PagedFile {
         let mut out = Vec::new();
         let slots = self.superblock.identity_hash_pages as usize * HASH_SLOTS;
         for slot in 0..slots {
-            let page_id = self.superblock.identity_hash_page + (slot / HASH_SLOTS) as u32;
             let off = (slot % HASH_SLOTS) * HASH_SLOT;
-            let rec = self.page(page_id)?;
+            let rec = self.page_in_run(self.superblock.identity_hash_page, slot / HASH_SLOTS)?;
             let mut cur = &rec[off + 8..];
             let rec_page = read_u32(&mut cur)?;
             if rec_page == 0 {
@@ -1220,7 +1240,6 @@ impl PagedFile {
         };
         for (name, dir) in &self.namespaces {
             let mut maps = JoinMaps::default();
-            maps.reserve(dir.intern_len as usize);
             for id in 0..dir.intern_len {
                 let value = match self.intern_string(dir, id) {
                     Some(value) => value,
@@ -1248,9 +1267,8 @@ impl PagedFile {
             }
             for ((leaf, join, sum), dref) in &dir.rollups {
                 for i in 0..dref.count as usize {
-                    let page = dref.page + (i / PARENTS_PER_PAGE) as u32;
                     let off = (i % PARENTS_PER_PAGE) * PARENT_ENTRY;
-                    let rec = self.page(page)?;
+                    let rec = self.page_in_run(dref.page, i / PARENTS_PER_PAGE)?;
                     let parent = read_u32(&mut &rec[off..])?;
                     if let Some(row) = self.rollup(dir, (*leaf, *join, *sum), parent) {
                         maps.insert_rollup((*leaf, *join, *sum), parent, row);
