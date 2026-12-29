@@ -1241,11 +1241,12 @@ impl LogWriter {
         Ok(paged)
     }
 
-    /// Committed records on pages `(after_page + 1)..=committed_pages` of the
-    /// snapshot this writer has adopted, not a later snapshot on disk.
+    /// Committed records on pages `(after_page + 1)..=committed_pages` of
+    /// `manifest`, which this writer need not have adopted.
     pub(crate) fn records_after(
         &self,
         path: &Path,
+        manifest: &crate::objects::Manifest,
         after_page: u32,
     ) -> Result<Vec<ObjectRecord>, String> {
         if self.objects.is_none() {
@@ -1262,10 +1263,10 @@ impl LogWriter {
         visit_manifest_pages(
             &objects_dir(path),
             ManifestCover {
-                prefix: &self.prefix_segments,
-                tail: &self.segments,
-                checkpoint_pages: self.checkpoint_pages,
-                committed: self.committed,
+                prefix: &manifest.prefix_segments,
+                tail: &manifest.segments,
+                checkpoint_pages: manifest.checkpoint_pages,
+                committed: manifest.committed_pages,
             },
             after_page,
             deks.as_ref(),
