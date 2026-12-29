@@ -364,3 +364,219 @@ fn racing_versioned_writers_end_at_the_highest_version() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod sequences {
+    use super::*;
+    use proptest::{collection::vec, prelude::*, test_runner::RngSeed};
+
+    #[derive(Debug, Clone, Copy)]
+    struct Write {
+        key: &'static str,
+        version: u64,
+        value: Option<u8>, // None hides the identity.
+    }
+
+    impl Write {
+        fn input(self) -> (ObjectRecord, u64) {
+            let record = match self.value {
+                Some(v) => versioned(self.key, &v.to_string()),
+                None => rec("Thing", self.key, true, &[]),
+            };
+            (record, self.version)
+        }
+    }
+
+    #[derive(Debug)]
+    enum Op {
+        Source(Vec<Write>),
+        Append(&'static str, u8),
+        Overlay(&'static str, u8),
+    }
+
+    fn operation() -> impl Strategy<Value = Op> {
+        let key = prop::sample::select(vec!["a", "b"]);
+        let write = (
+            key.clone(),
+            1..=6u64,
+            prop::option::weighted(0.75, any::<u8>()),
+        )
+            .prop_map(|(key, version, value)| Write {
+                key,
+                version,
+                value,
+            });
+        prop_oneof![
+            4 => vec(write.clone(), 1).prop_map(Op::Source),
+            2 => vec(write, 2..=4).prop_map(Op::Source),
+            2 => (key.clone(), any::<u8>()).prop_map(|(k, v)| Op::Append(k, v)),
+            2 => (key, any::<u8>()).prop_map(|(k, v)| Op::Overlay(k, v)),
+        ]
+    }
+
+    #[derive(Default)]
+    struct Model {
+        version: u64,
+        gen: u64,
+        hidden: bool,
+        props: HashMap<String, String>,
+    }
+
+    impl Model {
+        fn append(&mut self, value: u8) {
+            self.gen += 1;
+            // A hide preserves the last payload but retires the overlay.
+            if self.hidden {
+                self.props.clear();
+            }
+            self.hidden = false;
+            self.props.insert("v".into(), value.to_string());
+        }
+
+        fn apply(&mut self, write: Write) -> ApplyStatus {
+            match write.version.cmp(&self.version) {
+                std::cmp::Ordering::Less => return ApplyStatus::Stale,
+                std::cmp::Ordering::Equal => return ApplyStatus::Duplicate,
+                std::cmp::Ordering::Greater => self.version = write.version,
+            }
+            if let Some(value) = write.value {
+                self.append(value);
+            } else {
+                self.gen += 1;
+                self.hidden = true;
+            }
+            ApplyStatus::Applied
+        }
+    }
+
+    fn check(store: &Store, model: &HashMap<&str, Model>) {
+        for key in ["a", "b"] {
+            let loaded = store.load(NS, "Thing", key, &PropertyAcl::allow_all());
+            let Some(expected) = model.get(key) else {
+                assert!(loaded.is_err());
+                continue;
+            };
+            let actual = loaded.unwrap();
+            assert_eq!(actual.source_version, expected.version, "{key}");
+            assert_eq!(actual.gen, expected.gen, "{key}");
+            assert_eq!(actual.hidden, expected.hidden, "{key}");
+            assert_eq!(actual.props, expected.props, "{key}");
+        }
+    }
+
+    fn ingest(store: &mut Store, writes: &[Write]) -> Vec<ApplyStatus> {
+        if let [write] = writes {
+            let (record, version) = write.input();
+            vec![store.ingest_versioned(record, version).unwrap()]
+        } else {
+            store
+                .ingest_versioned_batch(writes.iter().copied().map(Write::input).collect())
+                .unwrap()
+        }
+    }
+
+    fn run(prefix: &[Op], tail: &[Op]) {
+        let (dir, log) = temp_log("source-sequence");
+        // Exercise the file log directly, without object-storage snapshots.
+        drop(LogWriter::create_superblock(&log, SyncPolicy::None).unwrap());
+        let open = || Store::open_with_sync(&log, SyncPolicy::None).unwrap();
+        let mut store = open();
+        let mut model = HashMap::<_, Model>::new();
+        for (i, op) in prefix.iter().chain(tail).enumerate() {
+            match op {
+                Op::Source(writes) => {
+                    let expected: Vec<_> = writes
+                        .iter()
+                        .map(|&w| model.entry(w.key).or_default().apply(w))
+                        .collect();
+                    assert_eq!(ingest(&mut store, writes), expected);
+                }
+                &Op::Append(key, v) => {
+                    store.append(versioned(key, &v.to_string())).unwrap();
+                    model.entry(key).or_default().append(v);
+                }
+                &Op::Overlay(key, v) => {
+                    if let Some(row) = model.get_mut(key).filter(|r| !r.hidden) {
+                        store
+                            .apply_overlay(
+                                OverlayPatch {
+                                    namespace: NS.into(),
+                                    kind: "Thing".into(),
+                                    key: key.into(),
+                                    props: HashMap::from([("note".into(), v.to_string())]),
+                                    ..Default::default()
+                                },
+                                format!("edit-{i}"),
+                                Some(row.gen),
+                            )
+                            .unwrap();
+                        row.gen += 1;
+                        row.props.insert("note".into(), v.to_string());
+                    }
+                }
+            }
+            check(&store, &model);
+            if i + 1 == prefix.len() && !model.is_empty() {
+                // Force log replay, then checkpoint recovery without the join sidecar.
+                drop(store);
+                for path in [
+                    Store::join_map_path(&log),
+                    Store::join_delta_path(&log),
+                    Store::checkpoint_path(&log),
+                    Store::checkpoint_prev_path(&log),
+                ] {
+                    if path.exists() {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                crate::log::take_pages_decoded();
+                store = open();
+                assert!(crate::log::take_pages_decoded() > 0);
+                check(&store, &model);
+                store.checkpoint().unwrap();
+                drop(store);
+                std::fs::remove_file(Store::join_map_path(&log)).unwrap();
+                crate::log::take_pages_decoded();
+                store = open();
+                assert_eq!(crate::log::take_pages_decoded(), 0);
+                check(&store, &model);
+            }
+        }
+        // Only source writes have retry semantics. Keep original batch boundaries.
+        for op in prefix {
+            if let Op::Source(writes) = op {
+                let expected: Vec<_> = writes
+                    .iter()
+                    .map(|w| {
+                        if w.version == model[w.key].version {
+                            ApplyStatus::Duplicate
+                        } else {
+                            ApplyStatus::Stale
+                        }
+                    })
+                    .collect();
+                assert_eq!(ingest(&mut store, writes), expected);
+                check(&store, &model);
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_version_sequences() {
+        let seed = 423;
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 32,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Default::default()
+        });
+        let sequences = (vec(operation(), 1..=10), vec(operation(), 0..=6));
+        if let Err(failure) = runner.run(&sequences, |(prefix, tail)| {
+            run(&prefix, &tail);
+            Ok(())
+        }) {
+            panic!("seed {seed}: {failure}");
+        }
+    }
+}
