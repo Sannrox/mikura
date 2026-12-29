@@ -562,21 +562,22 @@ impl JoinMaps {
     fn pin_intern(&self, id: u32) -> Option<&str> {
         let (file, dir) = self.paged_ns()?;
         let mut pin = self.intern_pin.lock().ok()?;
-        if let Some(&idx) = pin.by_id.get(&id) {
-            let ptr = pin.strings[idx].as_ref() as *const str;
-            drop(pin);
-            // SAFETY: intern pins are Box<str>; Vec reallocation moves the
-            // boxes, not the string bytes. Pins are never removed while
-            // JoinMaps is shared (`drop_heap` needs exclusive &mut).
-            return Some(unsafe { &*ptr });
-        }
-        let boxed: Box<str> = file.intern_string(dir, id)?.into_boxed_str();
-        let ptr = boxed.as_ref() as *const str;
-        let idx = pin.strings.len();
-        pin.by_id.insert(id, idx);
-        pin.strings.push(boxed);
+        let idx = if let Some(&idx) = pin.by_id.get(&id) {
+            idx
+        } else {
+            let boxed = file.intern_string(dir, id)?.into_boxed_str();
+            let idx = pin.strings.len();
+            pin.strings.push(boxed);
+            pin.by_id.insert(id, idx);
+            idx
+        };
+        let ptr = pin.strings[idx].as_ref() as *const str;
         drop(pin);
-        Some(unsafe { &*ptr })
+        // SAFETY: growing the vector moves boxes, never their string bytes.
+        // Removing pins requires exclusive access to JoinMaps.
+        #[expect(unsafe_code, reason = "borrow pinned bytes beyond the mutex guard")]
+        let pinned = unsafe { &*ptr };
+        Some(pinned)
     }
 
     pub fn is_visible(&self, kind: &str, key: &str) -> bool {
@@ -749,6 +750,10 @@ impl JoinMaps {
         if let Some(&id) = self.intern_ix.get(value) {
             return id;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the infallible interner must never wrap and alias an existing ID"
+        )]
         let id = u32::try_from(self.intern.len()).expect("too many interned strings");
         let owned = value.to_string();
         self.intern.push(owned.clone());
@@ -1017,6 +1022,10 @@ impl JoinMaps {
         for (prop, value) in &props {
             owned.push((self.intern(prop), self.intern(value)));
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "all IDs were just allocated by this same interner"
+        )]
         self.insert_visible_ids(kind_id, key_id, owned)
             .expect("interned ids are valid");
         self.add_leaf_contribution(kind_id, key_id);
@@ -2019,8 +2028,8 @@ pub(crate) fn crc32(body: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-pub(crate) fn check_join_crc(body: &[u8], expected: u32) -> Result<(), String> {
-    if crc32(body) != expected {
+pub(crate) fn check_join_crc(body: &[u8], expected: &[u8]) -> Result<(), String> {
+    if crc32(body).to_le_bytes() != expected {
         Err("join checksum mismatch".into())
     } else {
         Ok(())
@@ -2057,7 +2066,7 @@ pub(crate) fn checksummed_body(bytes: &[u8]) -> Result<&[u8], String> {
         return Err("join sidecar too short".into());
     }
     let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
-    check_join_crc(body, u32::from_le_bytes(crc_bytes.try_into().unwrap()))?;
+    check_join_crc(body, crc_bytes)?;
     Ok(body)
 }
 
@@ -2079,6 +2088,10 @@ impl Checkpoint {
         if let Some(i) = self.ns.iter().position(|existing| existing == name) {
             return i as u32;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the infallible interner must never wrap and alias a namespace"
+        )]
         let id = u32::try_from(self.ns.len()).expect("namespace intern fits u32");
         self.ns.push(name.to_string());
         id

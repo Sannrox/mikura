@@ -669,6 +669,10 @@ impl Store {
         if let Some(&id) = self.ns_ix.get(namespace) {
             return id;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the infallible interner must never wrap and alias a namespace"
+        )]
         let id = u32::try_from(self.ns.len()).expect("namespace intern fits u32");
         self.ns.push(namespace.to_string());
         self.ns_ix.insert(namespace.to_string(), id);

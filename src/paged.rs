@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::codec::{read_u16, read_u32, read_u64, take};
 use crate::joins::{crc32, JoinMaps, LiveMeta, ACTION_NONE};
 
 /// Caller-set cap on decoded projection pages (ADR 0048). Zero is invalid.
@@ -213,20 +214,20 @@ fn parse_superblock(page: &[u8; PAGE]) -> Result<Superblock, String> {
     if !is_paged_magic(&page[..]) {
         return Err("bad join magic".into());
     }
+    let mut cur = &page[8..];
     Ok(Superblock {
         sourced: &page[..8] == JOIN_PAGED_SOURCED_MAGIC,
-        log_pages: u32::from_le_bytes(page[8..12].try_into().unwrap()),
-        page_count: u32::from_le_bytes(page[12..16].try_into().unwrap()),
-        identity_hash_page: u32::from_le_bytes(page[16..20].try_into().unwrap()),
-        identity_hash_pages: u32::from_le_bytes(page[20..24].try_into().unwrap()),
-        ns_blob_page: u32::from_le_bytes(page[24..28].try_into().unwrap()),
-        ns_blob_len: u32::from_le_bytes(page[28..32].try_into().unwrap()),
+        log_pages: read_u32(&mut cur)?,
+        page_count: read_u32(&mut cur)?,
+        identity_hash_page: read_u32(&mut cur)?,
+        identity_hash_pages: read_u32(&mut cur)?,
+        ns_blob_page: read_u32(&mut cur)?,
+        ns_blob_len: read_u32(&mut cur)?,
     })
 }
 
 fn check_page(page: &[u8; PAGE]) -> Result<(), String> {
-    let expected = u32::from_le_bytes(page[BODY..].try_into().unwrap());
-    if crc32(&page[..BODY]) != expected {
+    if crc32(&page[..BODY]).to_le_bytes() != page[BODY..] {
         Err("join checksum mismatch".into())
     } else {
         Ok(())
@@ -270,8 +271,7 @@ fn put_id_hash(
         let page = start + (slot / ID_SLOTS) as u32;
         let off = (slot % ID_SLOTS) * ID_SLOT;
         let body = &mut pages.page_mut(page)[off..off + ID_SLOT];
-        let stored_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
-        if stored_id == u32::MAX {
+        if body[4..8] == u32::MAX.to_le_bytes() {
             body[..4].copy_from_slice(&hash.to_le_bytes());
             body[4..8].copy_from_slice(&id.to_le_bytes());
             return Ok(());
@@ -305,8 +305,7 @@ fn put_ptr_hash(
         let page = start + (slot / HASH_SLOTS) as u32;
         let off = (slot % HASH_SLOTS) * HASH_SLOT;
         let body = &mut pages.page_mut(page)[off..off + HASH_SLOT];
-        let stored_page = u32::from_le_bytes(body[8..12].try_into().unwrap());
-        if stored_page == 0 {
+        if body[8..12] == 0u32.to_le_bytes() {
             body[..8].copy_from_slice(&hash.to_le_bytes());
             body[8..12].copy_from_slice(&rec_page.to_le_bytes());
             body[12..14].copy_from_slice(&rec_off.to_le_bytes());
@@ -415,30 +414,24 @@ fn parse_identity_row(bytes: &[u8], sourced: bool) -> Result<IdentityRow, String
     if bytes.len() < 33 {
         return Err("short identity row".into());
     }
-    let ns = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let kind = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let key = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let gen = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
-    let hidden = bytes[20] != 0;
-    let action = u32::from_le_bytes(bytes[21..25].try_into().unwrap());
-    let schema_version = u32::from_le_bytes(bytes[25..29].try_into().unwrap());
-    let n = u32::from_le_bytes(bytes[29..33].try_into().unwrap()) as usize;
-    let mut cur = 33;
+    let mut cur = bytes;
+    let ns = read_u32(&mut cur)?;
+    let kind = read_u32(&mut cur)?;
+    let key = read_u32(&mut cur)?;
+    let gen = read_u64(&mut cur)?;
+    let hidden = take::<1>(&mut cur)?[0] != 0;
+    let action = read_u32(&mut cur)?;
+    let schema_version = read_u32(&mut cur)?;
+    let n = read_u32(&mut cur)? as usize;
+    if n > cur.len() / 8 {
+        return Err("short identity pairs".into());
+    }
     let mut owned = Vec::with_capacity(n);
     for _ in 0..n {
-        if cur + 8 > bytes.len() {
-            return Err("short identity pairs".into());
-        }
-        let prop = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap());
-        let value = u32::from_le_bytes(bytes[cur + 4..cur + 8].try_into().unwrap());
-        owned.push((prop, value));
-        cur += 8;
+        owned.push((read_u32(&mut cur)?, read_u32(&mut cur)?));
     }
     let source_version = if sourced {
-        let bytes = bytes
-            .get(cur..cur + 8)
-            .ok_or_else(|| "short identity source version".to_string())?;
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        read_u64(&mut cur).map_err(|_| "short identity source version")?
     } else {
         0
     };
@@ -527,20 +520,11 @@ fn write_rollup_dirs(body: &mut Vec<u8>, dirs: &[((u32, u32, u32), DirRef)]) -> 
 }
 
 fn take_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    if cur.len() < 4 {
-        return Err("short paged directory".into());
-    }
-    let v = u32::from_le_bytes(cur[..4].try_into().unwrap());
-    *cur = &cur[4..];
-    Ok(v)
+    read_u32(cur).map_err(|_| "short paged directory".into())
 }
 
 fn take_str(cur: &mut &[u8]) -> Result<String, String> {
-    if cur.len() < 2 {
-        return Err("short paged name".into());
-    }
-    let len = u16::from_le_bytes(cur[..2].try_into().unwrap()) as usize;
-    *cur = &cur[2..];
+    let len = read_u16(cur).map_err(|_| "short paged name")? as usize;
     if cur.len() < len {
         return Err("short paged name".into());
     }
@@ -828,22 +812,24 @@ impl PageCache {
             if let Some(pos) = self.lru.iter().position(|p| *p == page) {
                 self.lru.remove(pos);
             }
-            self.lru.push_back(page);
-            return Ok(self.map.get(&page).expect("cached"));
-        }
-        if self.map.len() >= self.cap {
-            if let Some(old) = self.lru.pop_front() {
-                self.map.remove(&old);
+        } else {
+            if self.map.len() >= self.cap {
+                if let Some(old) = self.lru.pop_front() {
+                    self.map.remove(&old);
+                }
             }
+            let mut buf = Box::new([0u8; PAGE]);
+            file.seek(SeekFrom::Start(u64::from(page) * PAGE as u64))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut buf[..]).map_err(|e| e.to_string())?;
+            check_page(&buf)?;
+            self.map.insert(page, buf);
         }
-        let mut buf = Box::new([0u8; PAGE]);
-        file.seek(SeekFrom::Start(u64::from(page) * PAGE as u64))
-            .map_err(|e| e.to_string())?;
-        file.read_exact(&mut buf[..]).map_err(|e| e.to_string())?;
-        check_page(&buf)?;
-        self.map.insert(page, buf);
         self.lru.push_back(page);
-        Ok(self.map.get(&page).expect("inserted"))
+        self.map
+            .get(&page)
+            .map(Box::as_ref)
+            .ok_or_else(|| "missing cached page".into())
     }
 }
 
@@ -1019,11 +1005,11 @@ impl PagedFile {
         let mut out = Vec::with_capacity(list.count as usize);
         for i in 0..list.count as usize {
             let page = list.page + (i / U32_PER_PAGE) as u32;
-            let off = (i % U32_PER_PAGE) * 4;
+            let slot = i % U32_PER_PAGE;
             let Ok(rec) = self.page(page) else {
                 break;
             };
-            out.push(u32::from_le_bytes(rec[off..off + 4].try_into().unwrap()));
+            out.push(u32::from_le_bytes(rec.as_chunks().0[slot]));
         }
         out
     }
@@ -1034,11 +1020,11 @@ impl PagedFile {
         while lo < hi {
             let mid = (lo + hi) / 2;
             let page = list.page + (mid / U32_PER_PAGE) as u32;
-            let off = (mid % U32_PER_PAGE) * 4;
+            let slot = mid % U32_PER_PAGE;
             let Ok(rec) = self.page(page) else {
                 return false;
             };
-            let got = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
+            let got = u32::from_le_bytes(rec.as_chunks().0[slot]);
             match got.cmp(&key) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -1145,11 +1131,12 @@ impl PagedFile {
             let Ok(rec) = self.page(page) else {
                 break;
             };
-            let parent = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
+            let words = rec[off..].as_chunks().0;
+            let parent = u32::from_le_bytes(words[0]);
             let list = ListRef {
-                page: u32::from_le_bytes(rec[off + 4..off + 8].try_into().unwrap()),
-                pages: u32::from_le_bytes(rec[off + 8..off + 12].try_into().unwrap()),
-                count: u32::from_le_bytes(rec[off + 12..off + 16].try_into().unwrap()),
+                page: u32::from_le_bytes(words[1]),
+                pages: u32::from_le_bytes(words[2]),
+                count: u32::from_le_bytes(words[3]),
             };
             out.push((parent, self.list_ids(list)));
         }
@@ -1199,11 +1186,12 @@ impl PagedFile {
             let page_id = self.superblock.identity_hash_page + (slot / HASH_SLOTS) as u32;
             let off = (slot % HASH_SLOTS) * HASH_SLOT;
             let rec = self.page(page_id)?;
-            let rec_page = u32::from_le_bytes(rec[off + 8..off + 12].try_into().unwrap());
+            let mut cur = &rec[off + 8..];
+            let rec_page = read_u32(&mut cur)?;
             if rec_page == 0 {
                 continue;
             }
-            let rec_off = u16::from_le_bytes(rec[off + 12..off + 14].try_into().unwrap()) as usize;
+            let rec_off = read_u16(&mut cur)? as usize;
             match self.identity_at(rec_page, rec_off) {
                 Some(row) => out.push(row),
                 None => {
@@ -1263,7 +1251,7 @@ impl PagedFile {
                     let page = dref.page + (i / PARENTS_PER_PAGE) as u32;
                     let off = (i % PARENTS_PER_PAGE) * PARENT_ENTRY;
                     let rec = self.page(page)?;
-                    let parent = u32::from_le_bytes(rec[off..off + 4].try_into().unwrap());
+                    let parent = read_u32(&mut &rec[off..])?;
                     if let Some(row) = self.rollup(dir, (*leaf, *join, *sum), parent) {
                         maps.insert_rollup((*leaf, *join, *sum), parent, row);
                     }
@@ -1303,6 +1291,6 @@ pub(crate) fn persist_pages(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(crate) fn decode_path(path: &Path) -> Result<crate::joins::Checkpoint, String> {
-    let file = PagedFile::open(path, ServingBudget::from_bytes(PAGE * 32).expect("nonzero"))?;
+    let file = PagedFile::open(path, ServingBudget::from_bytes(PAGE * 32)?)?;
     file.decode_all()
 }

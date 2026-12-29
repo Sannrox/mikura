@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::codec::{read_str, take, write_str};
+use crate::codec::{read_str, read_u16, read_u32, read_u64, take, write_str};
 use crate::crypto::{
     decode_catalog, encode_catalog, encrypted_overhead, open_page_body, read_page_tenant,
     seal_page_body, tenant_of_namespace, Dek, DekStatus, LogKeys, WrappedDek, STORE_KEY_TENANT,
@@ -438,7 +438,7 @@ impl LogWriter {
         if magic == MAGIC && keys.is_some() {
             return Err("log is not encrypted".into());
         }
-        let committed = superblock_commit(&superblock);
+        let committed = superblock_commit(&superblock)?;
         let end = PAGE as u64 * u64::from(1 + committed);
         file.seek(SeekFrom::Start(end)).map_err(|e| e.to_string())?;
         let mut writer = Self::blank(file, sync, committed);
@@ -2247,7 +2247,12 @@ pub(crate) fn superblock_magic(superblock: &[u8]) -> Result<&[u8; 8], String> {
 
 /// The stored CRC of a sealed page.
 pub(crate) fn page_crc(page: &[u8]) -> u32 {
-    u32::from_le_bytes(page[..CRC_LEN].try_into().unwrap())
+    #[expect(
+        clippy::expect_used,
+        reason = "backup reads only complete, verified pages"
+    )]
+    let crc = page.first_chunk().expect("verified page contains a CRC");
+    u32::from_le_bytes(*crc)
 }
 
 pub(crate) fn superblock_catalog(
@@ -2286,7 +2291,7 @@ pub(crate) fn parse_superblock(superblock: &[u8]) -> Result<u32, String> {
     } else if magic != MAGIC && magic != V3_MAGIC {
         return Err("bad magic".into());
     }
-    Ok(superblock_commit(superblock))
+    superblock_commit(superblock)
 }
 
 fn parse_v1_superblock(superblock: &[u8]) -> Result<u32, String> {
@@ -2297,15 +2302,11 @@ fn parse_v1_superblock(superblock: &[u8]) -> Result<u32, String> {
     } else if magic != V1_MAGIC {
         return Err("bad magic".into());
     }
-    Ok(superblock_commit(superblock))
+    superblock_commit(superblock)
 }
 
-fn superblock_commit(superblock: &[u8]) -> u32 {
-    u32::from_le_bytes(
-        superblock[SUPER_COMMIT_OFF..SUPER_COMMIT_OFF + 4]
-            .try_into()
-            .unwrap(),
-    )
+fn superblock_commit(superblock: &[u8]) -> Result<u32, String> {
+    read_u32(&mut &superblock[SUPER_COMMIT_OFF..])
 }
 
 fn seal_page(page: &mut [u8]) {
@@ -2318,7 +2319,7 @@ pub(crate) fn verify_page(page: &[u8]) -> Result<(), String> {
     if page.len() != PAGE {
         return Err("short page".into());
     }
-    let expected = u32::from_le_bytes(page[..CRC_LEN].try_into().unwrap());
+    let expected = read_u32(&mut &page[..CRC_LEN])?;
     let mut hasher = Crc::new();
     hasher.update(&page[CRC_LEN..]);
     if hasher.finalize() != expected {
@@ -2347,11 +2348,11 @@ fn encode_body(record: &ObjectRecord) -> Result<Vec<u8>, String> {
     write_str(&mut body, &record.key)?;
     let nprops = u16::try_from(record.props.len()).map_err(|_| "too many props".to_string())?;
     body.extend_from_slice(&nprops.to_le_bytes());
-    let mut keys: Vec<_> = record.props.keys().cloned().collect();
-    keys.sort();
-    for key in keys {
-        write_str(&mut body, &key)?;
-        write_str(&mut body, record.props.get(&key).expect("prop"))?;
+    let mut props: Vec<_> = record.props.iter().collect();
+    props.sort_unstable_by_key(|(key, _)| *key);
+    for (key, value) in props {
+        write_str(&mut body, key)?;
+        write_str(&mut body, value)?;
     }
     // Trailing Action id string when present. Schema version follows as a
     // little-endian u32 only when it is not 1 (ADR 0035), then the source
@@ -2400,17 +2401,13 @@ fn decode_data_page(
 ) -> Result<(), String> {
     #[cfg(test)]
     PAGES_DECODED.with(|c| c.set(c.get() + 1));
-    let used = u16::from_le_bytes(page[CRC_LEN..PAGE_HDR].try_into().unwrap()) as usize;
+    let used = read_u16(&mut &page[CRC_LEN..PAGE_HDR])? as usize;
     if PAGE_HDR + used > PAGE {
         return Err("used past page".into());
     }
     let mut cur = &page[PAGE_HDR..PAGE_HDR + used];
     while !cur.is_empty() {
-        if cur.len() < 2 {
-            return Err("short record len".into());
-        }
-        let len = u16::from_le_bytes(cur[..2].try_into().unwrap()) as usize;
-        cur = &cur[2..];
+        let len = read_u16(&mut cur).map_err(|_| "short record len")? as usize;
         if cur.len() < len {
             return Err("short record body".into());
         }
@@ -2424,7 +2421,7 @@ fn decode_data_page(
 /// `v1_namespace` supplies it.
 fn decode_body(body: &[u8], v1_namespace: Option<&str>) -> Result<ObjectRecord, String> {
     let mut cur = body;
-    let gen = u64::from_le_bytes(take::<8>(&mut cur)?.try_into().unwrap());
+    let gen = read_u64(&mut cur)?;
     let hidden = take::<1>(&mut cur)?[0] != 0;
     let namespace = match v1_namespace {
         Some(namespace) => namespace.to_string(),
@@ -2435,7 +2432,7 @@ fn decode_body(body: &[u8], v1_namespace: Option<&str>) -> Result<ObjectRecord, 
     }
     let kind = read_str(&mut cur)?;
     let key = read_str(&mut cur)?;
-    let nprops = u16::from_le_bytes(take::<2>(&mut cur)?.try_into().unwrap()) as usize;
+    let nprops = read_u16(&mut cur)? as usize;
     let mut props = HashMap::new();
     for _ in 0..nprops {
         let k = read_str(&mut cur)?;
@@ -2450,14 +2447,14 @@ fn decode_body(body: &[u8], v1_namespace: Option<&str>) -> Result<ObjectRecord, 
         if cur.is_empty() {
             (action_id, 1, 0)
         } else if cur.len() == 4 || cur.len() == 12 {
-            let version = u32::from_le_bytes(take::<4>(&mut cur)?.try_into().unwrap());
+            let version = read_u32(&mut cur)?;
             if version == 0 {
                 return Err("schema version must be at least 1".into());
             }
             let source = if cur.is_empty() {
                 0
             } else {
-                let source = u64::from_le_bytes(take::<8>(&mut cur)?.try_into().unwrap());
+                let source = read_u64(&mut cur)?;
                 if source == 0 {
                     return Err("source version trailer must be at least 1".into());
                 }
@@ -2663,12 +2660,12 @@ mod tests {
     /// Tagged v0.1.0 `decode_body`: any bytes after properties fail closed.
     fn decode_body_reject_trailing(body: &[u8]) -> Result<ObjectRecord, String> {
         let mut cur = body;
-        let gen = u64::from_le_bytes(take::<8>(&mut cur)?.try_into().unwrap());
+        let gen = u64::from_le_bytes(*take(&mut cur)?);
         let hidden = take::<1>(&mut cur)?[0] != 0;
         let namespace = read_str(&mut cur)?;
         let kind = read_str(&mut cur)?;
         let key = read_str(&mut cur)?;
-        let nprops = u16::from_le_bytes(take::<2>(&mut cur)?.try_into().unwrap()) as usize;
+        let nprops = u16::from_le_bytes(*take(&mut cur)?) as usize;
         let mut props = HashMap::new();
         for _ in 0..nprops {
             let k = read_str(&mut cur)?;

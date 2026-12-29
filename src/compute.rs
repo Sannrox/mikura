@@ -1044,7 +1044,7 @@ fn page_objects(
     let cursor = if has_more && !nearest {
         let last = page
             .last()
-            .expect("a continuation requires a non-empty page");
+            .ok_or_else(|| ComputeError::Page("a continuation requires a non-empty page".into()))?;
         Some(encode_cursor(
             request,
             store.snapshot_stamp(),
@@ -1122,7 +1122,12 @@ fn rank_keys(
         }
     }
     ranked.sort_by(|left, right| {
-        cmp_ranked(&types, sorts, left, right).expect("ranked values were parsed")
+        #[expect(
+            clippy::expect_used,
+            reason = "sort_by requires a total order and each value was validated before sorting"
+        )]
+        let order = cmp_ranked(&types, sorts, left, right).expect("ranked values were parsed");
+        order
     });
     Ok(ranked)
 }

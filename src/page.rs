@@ -263,12 +263,7 @@ fn read_u8(cur: &mut &[u8]) -> Result<u8, String> {
 }
 
 fn read_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    if cur.len() < 4 {
-        return Err(page_err("cursor is truncated"));
-    }
-    let (head, rest) = cur.split_at(4);
-    *cur = rest;
-    Ok(u32::from_le_bytes(head.try_into().unwrap()))
+    crate::codec::read_u32(cur).map_err(|_| page_err("cursor is truncated"))
 }
 
 fn read_bytes(cur: &mut &[u8]) -> Result<Vec<u8>, String> {

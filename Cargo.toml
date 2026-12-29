@@ -2,6 +2,10 @@
 members = ["crates/mikura-ingest", "crates/mikura-host"]
 resolver = "2"
 
+# Applied only by the library Clippy pass. Cargo's [lints] applies to every target.
+[workspace.metadata]
+library-lints = ["clippy::unwrap_used", "clippy::expect_used", "clippy::panic", "unsafe_code"]
+
 [package]
 name = "mikura"
 # Release process: RELEASING.md. Agents never push v* tags.
