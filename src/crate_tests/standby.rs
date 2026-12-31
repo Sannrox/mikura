@@ -2,6 +2,8 @@
 
 use super::super::*;
 use super::helpers::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -31,6 +33,33 @@ fn n_of(store: &Store, key: &str) -> String {
         .get("n")
         .cloned()
         .unwrap()
+}
+
+/// Append `record` and return the path of the segment object it created.
+fn append_segment(writer: &mut Store, log: &std::path::Path, record: ObjectRecord) -> PathBuf {
+    let segments = || -> HashSet<PathBuf> {
+        std::fs::read_dir(crate::log::objects_dir(log))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("seg.")
+            })
+            .collect()
+    };
+    let before = segments();
+    writer.append(record).unwrap();
+    let mut added = segments().difference(&before).cloned().collect::<Vec<_>>();
+    assert_eq!(added.len(), 1, "one append seals one segment");
+    added.remove(0)
+}
+
+/// Flip the last byte of `path`, keeping its length, so the page checksum
+/// fails only once the segment is read. A second call restores it.
+fn flip_last_byte(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -110,6 +139,80 @@ fn wait_for_version_returns_the_write_that_reached_it() {
         .unwrap();
     assert!(standby.manifest_version() >= want);
     assert_eq!(n_of(&standby, "b"), "2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #429: the version moves only once its writes are applied.
+#[test]
+fn failed_follow_keeps_the_served_version_until_a_retry_applies_it() {
+    let (dir, log) = unique_log("follow-retry");
+    let mut writer = Store::create(&log).unwrap();
+    writer.append(item("a", "1")).unwrap();
+    let mut standby = Store::open_read_only(&log).unwrap();
+    let served = (standby.manifest_version(), standby.committed_pages());
+    writer.append(item("b", "2")).unwrap();
+    let unreadable = append_segment(&mut writer, &log, item("a", "3"));
+    let want = writer.manifest_version();
+
+    flip_last_byte(&unreadable);
+    for _ in 0..2 {
+        let err = standby.wait_for_version(want, Duration::ZERO).unwrap_err();
+        assert!(err.contains("committed page"), "{err}");
+        assert_eq!(
+            (standby.manifest_version(), standby.committed_pages()),
+            served
+        );
+    }
+
+    flip_last_byte(&unreadable);
+    standby.wait_for_version(want, Duration::ZERO).unwrap();
+    assert_eq!(standby.manifest_version(), want);
+    let fresh = Store::open_read_only(&log).unwrap();
+    for key in ["a", "b"] {
+        let load = |store: &Store| {
+            store
+                .load(NS, "Item", key, &PropertyAcl::allow_all())
+                .unwrap()
+        };
+        assert_eq!(load(&standby), load(&fresh));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #429: a follower that skipped a write must not publish the gap.
+#[test]
+fn promotion_after_a_failed_follow_checkpoints_every_logged_write() {
+    let (dir, log) = unique_log("follow-promote");
+    let mut writer = Store::create(&log).unwrap();
+    writer.append(item("a", "1")).unwrap();
+    let mut standby = Store::open_read_only(&log).unwrap();
+    let unreadable = append_segment(&mut writer, &log, item("b", "2"));
+    drop(writer);
+
+    flip_last_byte(&unreadable);
+    let err = standby.promote(Duration::ZERO).unwrap_err();
+    assert!(err.contains("committed page"), "{err}");
+    assert!(standby.is_read_only());
+
+    flip_last_byte(&unreadable);
+    standby.promote(Duration::ZERO).unwrap();
+    standby.append(item("c", "3")).unwrap();
+    standby.checkpoint().unwrap();
+    drop(standby);
+
+    // Without local projections the next open serves the published checkpoint.
+    for path in [
+        Store::join_map_path(&log),
+        Store::join_delta_path(&log),
+        Store::checkpoint_path(&log),
+        Store::checkpoint_prev_path(&log),
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    let reopened = Store::open(&log).unwrap();
+    for (key, n) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        assert_eq!(n_of(&reopened, key), n);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

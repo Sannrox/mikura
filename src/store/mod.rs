@@ -2633,8 +2633,9 @@ impl Store {
         self.writer.is_fenced()
     }
 
-    /// Adopt a later snapshot and apply its new pages to the live maps.
-    /// No-op when this process already serves the current version.
+    /// Apply a later snapshot's new pages to the live maps, then adopt it.
+    /// No-op when this process already serves the current version. A failed
+    /// read changes nothing, so the next call applies every missed write.
     pub fn follow(&mut self) -> Result<(), String> {
         let Some(manifest) = self.writer.live_manifest()? else {
             return Ok(());
@@ -2643,10 +2644,10 @@ impl Store {
             return Ok(());
         }
         let after = self.writer.committed_pages();
-        self.writer.adopt_snapshot(manifest);
-        for record in self.writer.records_after(&self.log, after)? {
+        for record in self.writer.records_after(&self.log, &manifest, after)? {
             self.apply_logged(record)?;
         }
+        self.writer.adopt_snapshot(manifest);
         self.dirty.clear();
         Ok(())
     }
@@ -3856,12 +3857,21 @@ impl Store {
     /// Recovery replay and the split commit path share this step, so a
     /// commit applied after its fsync equals the same commit replayed after
     /// a crash (#261).
+    ///
+    /// A schema record brings its own descriptor. Reading it back through the
+    /// tenant key could fail after earlier records of a batch were applied, and
+    /// replaying a batch over rows it already migrated can lose values (#429).
     fn apply_logged(&mut self, record: ObjectRecord) -> Result<(), String> {
-        let schema_namespace = record.namespace.clone();
-        let schema_kind = record.kind.clone();
-        let schema_key = record.key.clone();
+        if record.kind != SCHEMA_KIND {
+            return self.apply_record(record);
+        }
+        let schema = (!record.hidden)
+            .then(|| SchemaDescriptor::from_record(&record))
+            .transpose()?;
+        let namespace = record.namespace.clone();
+        let kind = record.key.clone();
         self.apply_record(record)?;
-        self.maybe_refresh_schema(&schema_namespace, &schema_kind, &schema_key)
+        self.set_leaf_measures(&namespace, &kind, schema)
     }
 
     fn maybe_refresh_schema(
@@ -3871,13 +3881,18 @@ impl Store {
         key: &str,
     ) -> Result<(), String> {
         if kind == SCHEMA_KIND {
-            self.refresh_leaf_measures(namespace, key)?;
+            let schema = self.schema(namespace, key)?;
+            self.set_leaf_measures(namespace, key, schema)?;
         }
         Ok(())
     }
 
-    fn refresh_leaf_measures(&mut self, namespace: &str, kind: &str) -> Result<(), String> {
-        let schema = self.schema(namespace, kind)?;
+    fn set_leaf_measures(
+        &mut self,
+        namespace: &str,
+        kind: &str,
+        schema: Option<SchemaDescriptor>,
+    ) -> Result<(), String> {
         match schema {
             Some(schema) => self
                 .joins_for_write(namespace)?
