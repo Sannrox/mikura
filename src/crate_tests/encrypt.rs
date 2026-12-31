@@ -3,6 +3,8 @@ use super::helpers::*;
 use crate::backup::{backup_log, restore_log, restore_point_at, verify_log};
 use crate::crypto::{LogKeys, MemoryKeyProvider, RuntimeProfile, STORE_KEY_TENANT};
 use crate::{KeyId, KeyProvider, KeyPurpose, TenantId, UnwrapGrant};
+use envelope_keys::{Dek, KeyError, ProviderDescription, UnwrapOutcome, WrappedDek};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn grant(tenant: &str) -> UnwrapGrant {
@@ -556,5 +558,114 @@ fn encrypted_write_overhead_is_measured() {
         ratio < 8.0,
         "encrypted log {enc_len} vs plaintext {plain_len} ratio {ratio}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Delegates to a development provider, but every unwrap fails once
+/// `unwraps_left` reaches zero.
+struct OutageProvider {
+    inner: MemoryKeyProvider,
+    unwraps_left: AtomicUsize,
+}
+
+impl KeyProvider for OutageProvider {
+    fn describe(&self) -> ProviderDescription {
+        self.inner.describe()
+    }
+    fn wrap(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyPurpose,
+        dek: &Dek,
+    ) -> Result<WrappedDek, KeyError> {
+        self.inner.wrap(tenant, purpose, dek)
+    }
+    fn rewrap(&self, wrapped: &WrappedDek, dek: &Dek) -> Result<WrappedDek, KeyError> {
+        self.inner.rewrap(wrapped, dek)
+    }
+    fn unwrap(
+        &self,
+        wrapped: &WrappedDek,
+        grant: &UnwrapGrant,
+        engine: &str,
+        now_unix_secs: i64,
+    ) -> Result<UnwrapOutcome, KeyError> {
+        self.unwraps_left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map_err(|_| KeyError::WrapFailed)?;
+        self.inner.unwrap(wrapped, grant, engine, now_unix_secs)
+    }
+    fn rotate_kek(&self) -> Result<KeyId, KeyError> {
+        self.inner.rotate_kek()
+    }
+    fn complete_kek_rotation(&self) -> Result<(), KeyError> {
+        self.inner.complete_kek_rotation()
+    }
+    fn revoke_kek(&self) -> Result<(), KeyError> {
+        self.inner.revoke_kek()
+    }
+    fn revoke_dek(&self, dek_id: &KeyId) -> Result<(), KeyError> {
+        self.inner.revoke_dek(dek_id)
+    }
+}
+
+/// #429: a key outage while a followed batch is applied must not leave it half
+/// applied. Replaying these two renames over the migrated row loses a value.
+#[test]
+fn key_outage_while_following_does_not_split_a_migration_batch() {
+    let (dir, log) = temp_log("enc-follow-outage");
+    let provider = Arc::new(OutageProvider {
+        inner: MemoryKeyProvider::new(RuntimeProfile::Development).unwrap(),
+        unwraps_left: AtomicUsize::new(usize::MAX),
+    });
+    let keys = || {
+        LogKeys::new(
+            Arc::clone(&provider) as Arc<dyn KeyProvider + Send + Sync>,
+            vec![grant(STORE_KEY_TENANT), grant("acme")],
+        )
+        .unwrap()
+    };
+    let ns = tenant_namespace("acme", "ns").unwrap();
+    let schema = |properties: [&str; 2], rename: Option<(&str, &str)>| {
+        let mut schema = SchemaDescriptor {
+            kind: "Item".into(),
+            properties: properties.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        schema.migration.rename = rename
+            .map(|(from, to)| (from.into(), to.into()))
+            .into_iter()
+            .collect();
+        schema.to_record(&ns).unwrap()
+    };
+    let mut writer = Store::create_with_keys(&log, keys()).unwrap();
+    writer.append(schema(["a", "c"], None)).unwrap();
+    writer
+        .append(rec_in(&ns, "Item", "k", false, &[("a", "1"), ("c", "2")]))
+        .unwrap();
+    let standbys = [(); 8].map(|()| Store::open_read_only_with_keys(&log, keys()).unwrap());
+    writer.append(schema(["b", "c"], Some(("a", "b")))).unwrap();
+    writer.append(schema(["a", "b"], Some(("c", "a")))).unwrap();
+
+    // One unwrap decrypts the tenant's pages. Start the outage at each later
+    // one, so it reaches every record of the batch.
+    for (applied, mut standby) in standbys.into_iter().enumerate() {
+        provider.unwraps_left.store(1 + applied, Ordering::SeqCst);
+        let during = standby.follow();
+        provider.unwraps_left.store(usize::MAX, Ordering::SeqCst);
+        standby.follow().unwrap();
+
+        assert_eq!(standby.manifest_version(), writer.manifest_version());
+        let row = standby
+            .load(&ns, "Item", "k", &PropertyAcl::allow_all())
+            .unwrap();
+        assert_eq!(
+            row.props,
+            HashMap::from([("a".into(), "2".into()), ("b".into(), "1".into())]),
+            "outage after {applied} more unwraps, follow: {during:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
