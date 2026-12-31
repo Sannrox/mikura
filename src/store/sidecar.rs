@@ -6,9 +6,9 @@ use std::path::Path;
 use crate::codec::{read_str, read_u32, read_u64, take, write_str};
 use crate::crypto::{matches_tenant, Dek};
 use crate::joins::{
-    append_checksummed, check_join_crc, checksummed_body, crc32, read_checksummed,
-    write_checksummed, Checkpoint, JoinMaps, LiveMeta, ACTION_NONE, JOIN_DELTA_MAGIC,
-    JOIN_DELTA_MAGIC_SOURCED, JOIN_DELTA_MAGIC_V5, JOIN_MAGIC,
+    append_checksummed, bounded_capacity, check_join_crc, checksummed_body, crc32,
+    read_checksummed, write_checksummed, Checkpoint, JoinMaps, LiveMeta, ACTION_NONE,
+    JOIN_DELTA_MAGIC, JOIN_DELTA_MAGIC_SOURCED, JOIN_DELTA_MAGIC_V5, JOIN_MAGIC,
 };
 use crate::log::{read_records_after_with_keys, LogWriter};
 use crate::JOIN_FORMAT_V5;
@@ -450,8 +450,9 @@ impl Store {
 
     pub(super) fn decode_projection_after_magic(cur: &mut &[u8]) -> Result<ProjectionBody, String> {
         let ns_n = read_u32(cur)? as usize;
-        let mut all_joins = HashMap::with_capacity(ns_n);
-        let mut ns = Vec::with_capacity(ns_n);
+        let mut all_joins =
+            HashMap::with_capacity(bounded_capacity::<(String, JoinMaps)>(ns_n, cur.len()));
+        let mut ns = Vec::with_capacity(bounded_capacity::<String>(ns_n, cur.len()));
         let mut identity = HashMap::new();
         let mut hidden_props = HashMap::new();
         for _ in 0..ns_n {
@@ -465,7 +466,9 @@ impl Store {
             let ns_id = intern_ns_name(&mut ns, &namespace)?;
             let intern_n = read_u32(cur)? as usize;
             let mut joins = JoinMaps::default();
-            joins.intern.reserve(intern_n);
+            joins
+                .intern
+                .reserve(bounded_capacity::<String>(intern_n, cur.len()));
             for i in 0..intern_n {
                 let value = read_str(cur)?;
                 joins.intern_ix.insert(value.clone(), i as u32);
@@ -478,7 +481,7 @@ impl Store {
                 let gen = read_u64(cur)?;
                 let hidden = take::<1>(cur)?[0] != 0;
                 let cn = read_u32(cur)? as usize;
-                let mut owned = Vec::with_capacity(cn);
+                let mut owned = Vec::with_capacity(bounded_capacity::<(u32, u32)>(cn, cur.len()));
                 if joins.intern.get(kind_id as usize).is_none() {
                     return Err("bad intern kind".into());
                 }
@@ -941,7 +944,7 @@ fn read_delta_rows(
 ) -> Result<(u32, Vec<DeltaRow>), String> {
     let pages = read_u32(cur)?;
     let n = read_u32(cur)? as usize;
-    let mut rows = Vec::with_capacity(n);
+    let mut rows = Vec::with_capacity(bounded_capacity::<DeltaRow>(n, cur.len()));
     for _ in 0..n {
         let namespace = read_str(cur)?;
         let kind = read_str(cur)?;
@@ -949,7 +952,7 @@ fn read_delta_rows(
         let gen = read_u64(cur)?;
         let hidden = take::<1>(cur)?[0] != 0;
         let cn = read_u32(cur)? as usize;
-        let mut props = HashMap::with_capacity(cn);
+        let mut props = HashMap::with_capacity(bounded_capacity::<(String, String)>(cn, cur.len()));
         for _ in 0..cn {
             let name = read_str(cur)?;
             let value = read_str(cur)?;

@@ -1863,7 +1863,8 @@ impl JoinMaps {
                 return Err("bad intern measure".into());
             }
             let pn = crate::codec::read_u32(cur)? as usize;
-            let mut parents = HashMap::with_capacity(pn);
+            let mut parents =
+                HashMap::with_capacity(bounded_capacity::<(u32, (u32, i64))>(pn, cur.len()));
             for _ in 0..pn {
                 let parent = crate::codec::read_u32(cur)?;
                 let count = crate::codec::read_u32(cur)?;
@@ -2026,6 +2027,14 @@ pub(crate) fn crc32(body: &[u8]) -> u32 {
     let mut hasher = Crc::new();
     hasher.update(body);
     hasher.finalize()
+}
+
+/// Elements of `T` to reserve for a `count` read from stored bytes: at most
+/// what `bytes_left`, the input still to decode, would fill. The count may be
+/// damaged, and a refused reservation aborts the process. A collection whose
+/// elements outgrow their encoding grows as they are read.
+pub(crate) fn bounded_capacity<T>(count: usize, bytes_left: usize) -> usize {
+    count.min(bytes_left / size_of::<T>().max(1))
 }
 
 pub(crate) fn check_join_crc(body: &[u8], expected: &[u8]) -> Result<(), String> {

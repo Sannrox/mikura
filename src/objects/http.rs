@@ -355,9 +355,15 @@ fn http_exchange(
         match headers.get("content-length") {
             Some(value) => {
                 let len = value.parse::<usize>().map_err(|_| after_send())?;
-                let mut payload = vec![0u8; len];
-                if len > 0 {
-                    reader.read_exact(&mut payload).map_err(|_| after_send())?;
+                // Grows with the bytes that arrive; the announced length only
+                // says where the body ends.
+                let mut payload = Vec::new();
+                reader
+                    .take(len as u64)
+                    .read_to_end(&mut payload)
+                    .map_err(|_| after_send())?;
+                if payload.len() != len {
+                    return Err(after_send());
                 }
                 payload
             }
@@ -649,6 +655,15 @@ mod tests {
         let endpoint = serve_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello");
         let store = HttpStore::connect(&endpoint, None).unwrap();
         assert_eq!(store.get("x").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_body_shorter_than_announced_is_unavailable() {
+        let endpoint =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhello");
+        let store = HttpStore::connect(&endpoint, None).unwrap();
+        let err = store.get("x").unwrap_err();
+        assert_eq!(err.kind_name(), "unavailable", "{err}");
     }
 
     #[test]

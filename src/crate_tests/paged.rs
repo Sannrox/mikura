@@ -206,3 +206,66 @@ fn budgeted_encrypted_sidecar_stays_sealed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The writer skips a namespace without joins, such as a revoked tenant's,
+/// but keeps its id, so ids may exceed the number of directory entries.
+/// The encoder keeps the store's namespace ids and writes no entry for a
+/// namespace without joins, so an id says nothing about the file's size.
+#[test]
+fn a_projection_opens_however_many_namespace_ids_it_skips() {
+    let (dir, log) = temp_log("paged-skipped-ns");
+    let mut names: Vec<_> = (0..100_000).map(|i| format!("gone-{i}")).collect();
+    let mut identity = std::collections::HashMap::new();
+    let mut joins = std::collections::HashMap::new();
+    for (name, gen) in [("first", 7), ("second", 8)] {
+        let mut maps = crate::joins::JoinMaps::default();
+        let (kind, key) = (maps.intern("Thing"), maps.intern("k"));
+        let meta = crate::joins::LiveMeta {
+            gen,
+            hidden: false,
+            action_id: None,
+            schema_version: 1,
+            source_version: 0,
+        };
+        identity.insert((names.len() as u32, kind, key), meta);
+        names.push(name.to_string());
+        joins.insert(name.to_string(), maps);
+    }
+    let bytes = crate::paged::encode(1, &names, &identity, &Default::default(), &joins).unwrap();
+    let path = Store::join_map_path(&log);
+    crate::paged::persist_pages(&path, &bytes).unwrap();
+
+    let file = crate::paged::PagedFile::open(&path, budget()).unwrap();
+    let loaded = file.decode_all().unwrap();
+    assert_eq!(loaded.identity.len(), 2);
+    for (id, meta) in &loaded.identity {
+        let name = &loaded.ns[id.0 as usize];
+        assert_eq!(meta.gen, if name == "first" { 7 } else { 8 }, "{name}");
+        assert_eq!(file.identity(*id).unwrap().0.gen, meta.gen);
+        assert_eq!(file.ns_dir(name).unwrap().ns_id, id.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_identity_row_of_an_unlisted_namespace_is_an_error() {
+    let (dir, log) = temp_log("paged-unlisted-ns");
+    let meta = crate::joins::LiveMeta {
+        gen: 1,
+        hidden: false,
+        action_id: None,
+        schema_version: 1,
+        source_version: 0,
+    };
+    let identity = [((0, 0, 0), meta)].into();
+    let names = ["unlisted".to_string()];
+    let none = Default::default();
+    let bytes = crate::paged::encode(1, &names, &identity, &none, &Default::default()).unwrap();
+    let path = Store::join_map_path(&log);
+    crate::paged::persist_pages(&path, &bytes).unwrap();
+    let Err(error) = crate::paged::decode_path(&path) else {
+        panic!("a row without its namespace must not load");
+    };
+    assert!(error.contains("unknown namespace"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

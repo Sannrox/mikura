@@ -20,6 +20,7 @@ use crc32fast::Hasher as Crc;
 
 use crate::codec::{read_str, read_u32, read_u64, take, write_str};
 use crate::crypto::{decode_catalog, encode_catalog, WrappedDek};
+use crate::joins::bounded_capacity;
 
 /// Snapshot object magic (`MKMANI02`).
 pub const MANIFEST_FORMAT: &[u8; 8] = b"MKMANI02";
@@ -479,7 +480,7 @@ fn write_segments(body: &mut Vec<u8>, segments: &[Segment]) -> Result<(), String
 
 fn read_segments(cur: &mut &[u8]) -> Result<Vec<Segment>, String> {
     let n = read_u32(cur)? as usize;
-    let mut segments = Vec::with_capacity(n);
+    let mut segments = Vec::with_capacity(bounded_capacity::<Segment>(n, cur.len()));
     for _ in 0..n {
         let key = read_str(cur)?;
         if !valid_key(&key) {
